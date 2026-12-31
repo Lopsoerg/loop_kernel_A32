@@ -28,6 +28,9 @@ struct mmc_mq_terminal {
 	u64 token;
 	atomic64_t completion_gate;
 	blk_status_t status;
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+	unsigned int public_prefix;
+#endif
 	enum mmc_mq_terminal_state state;
 };
 
@@ -39,6 +42,10 @@ enum blk_eh_timer_return mmc_mq_terminal_timeout(struct mmc_mq_terminal *term,
 			struct request *rq, u64 token);
 int mmc_mq_terminal_retire(struct mmc_mq_terminal *term, struct request *rq,
 			   u64 token, blk_status_t status, unsigned int bytes);
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+int mmc_mq_terminal_retire_write(struct mmc_mq_terminal *, struct request *,
+                                u64, blk_status_t, unsigned int);
+#endif
 void mmc_mq_terminal_complete(struct mmc_mq_terminal *term, struct request *rq,
 			      u64 token);
 int mmc_mq_terminal_drain(struct mmc_mq_terminal *term);

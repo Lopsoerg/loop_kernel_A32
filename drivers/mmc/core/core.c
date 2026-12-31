@@ -44,6 +44,13 @@
 #include <trace/events/mmc.h>
 
 #include "core.h"
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+int mmc_a32_public_pm_wait(struct mmc_host *h);
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_PM_DRAIN
+int mmc_a32_public_pm_prepare(struct mmc_host *h);
+void mmc_a32_public_pm_open_locked(struct mmc_host *h);
+#endif
+#endif
 #include "card.h"
 #include "bus.h"
 #include "host.h"
@@ -4357,6 +4364,7 @@ void mmc_a32_pilot_stop_scan(struct mmc_host *host)
  * Keep actual detection/removal and unknown scan-disable reasons strict.
  * No new request, command replay, timer restart or PM ref drop here.
  */
+
 bool mmc_a32_pilot_prepare_drain(struct mmc_card *card)
 {
 	struct mmc_host *host = card->host;
@@ -4396,6 +4404,9 @@ void mmc_a32_pilot_pm_unbind(struct mmc_card *card)
 	spin_lock_irqsave(&host->lock, flags);
 	if (READ_ONCE(a32_pilot_prepare_host) == host)
 		WRITE_ONCE(a32_pilot_prepare_host, NULL);
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_PM_DRAIN
+	mmc_a32_public_pm_open_locked(host);
+#endif
 	WARN_ON_ONCE(cmpxchg(&a32_pilot_pm_host, host, NULL) != host);
 	spin_unlock_irqrestore(&host->lock, flags);
 }
@@ -4431,6 +4442,12 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 	case PM_HIBERNATION_PREPARE:
 	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_PM_DRAIN
+		/* Close new admission before any real scan gate changes; an
+		 * accepted bounded write may retire while PREPARE waits. */
+		if (mmc_a32_public_pm_prepare(host))
+			return notifier_from_errno(-EBUSY);
+#endif
 		spin_lock_irqsave(&host->lock, flags);
 #ifdef CONFIG_MMC_A32_MQ_PILOT
 		mmc_a32_pilot_prepare_sleep(host);
@@ -4438,7 +4455,11 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 		host->rescan_disable = 1;
 		spin_unlock_irqrestore(&host->lock, flags);
 #ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
-		if (mmc_a32_scratch_pm_wait(host, false))
+		if (
+#if defined(CONFIG_MMC_A32_SD_MQ_PUBLIC_RW) && !defined(CONFIG_MMC_A32_SD_MQ_PUBLIC_PM_DRAIN)
+		    mmc_a32_public_pm_wait(host) ||
+#endif
+		    mmc_a32_scratch_pm_wait(host, false))
 			return notifier_from_errno(-EBUSY);
 #endif
 		cancel_delayed_work_sync(&host->detect);
@@ -4472,6 +4493,13 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_PM_DRAIN
+		/* Also covers PREPARE veto before this notifier was reached.
+		 * On timeout no new rescan was published, and admission was
+		 * reopened by prepare(); do not interrupt the accepted write. */
+		if (mmc_a32_public_pm_prepare(host))
+			break;
+#endif
 #ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
 		/* Another notifier may have vetoed PREPARE before us. Do not
 		 * manufacture detect_change in the middle of a committed write.
@@ -4483,12 +4511,19 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 			WRITE_ONCE(host->rescan_disable, 1);
 		}
 		spin_unlock_irqrestore(&host->lock, flags);
-		if (mmc_a32_scratch_pm_wait(host, false))
+		if (
+#if defined(CONFIG_MMC_A32_SD_MQ_PUBLIC_RW) && !defined(CONFIG_MMC_A32_SD_MQ_PUBLIC_PM_DRAIN)
+		    mmc_a32_public_pm_wait(host) ||
+#endif
+		    mmc_a32_scratch_pm_wait(host, false))
 			break; /* keep this uncertain host fenced; do not rescan */
 #endif
 		spin_lock_irqsave(&host->lock, flags);
 #ifdef CONFIG_MMC_A32_MQ_PILOT
 		if (mmc_a32_pilot_post_sleep(host)) {
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_PM_DRAIN
+			mmc_a32_public_pm_open_locked(host);
+#endif
 			spin_unlock_irqrestore(&host->lock, flags);
 			/* The flag is already published; do not toggle it again. */
 			mmc_schedule_delayed_work(&host->detect, 0);

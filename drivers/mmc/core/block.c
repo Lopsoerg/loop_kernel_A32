@@ -4345,7 +4345,9 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 
 	if (pilot) {
 		md->queue.card = card;
+		#ifndef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
 		md->read_only = true;
+#endif
 		ret = mmc_pilot_init(&md->queue);
 	} else {
 		ret = mmc_init_queue(&md->queue, card, &md->lock, subname, area_type);
@@ -4367,7 +4369,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	md->parent = parent;
 	set_disk_ro(md->disk, md->read_only || default_ro);
 	md->disk->flags = GENHD_FL_EXT_DEVT;
-	if (pilot || (area_type & (MMC_BLK_DATA_AREA_RPMB | MMC_BLK_DATA_AREA_BOOT)))
+	if ((pilot && !IS_ENABLED(CONFIG_MMC_A32_SD_MQ_PUBLIC_RW)) || (area_type & (MMC_BLK_DATA_AREA_RPMB | MMC_BLK_DATA_AREA_BOOT)))
 		md->disk->flags |= GENHD_FL_NO_PART_SCAN;
 
 	/*
@@ -4383,7 +4385,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	 */
 
 	snprintf(md->disk->disk_name, sizeof(md->disk->disk_name),
-		 pilot ? "mmcmqro%u%s" : "mmcblk%u%s", card->host->index,
+		 pilot && !IS_ENABLED(CONFIG_MMC_A32_SD_MQ_PUBLIC_RW) ? "mmcmqro%u%s" : "mmcblk%u%s", card->host->index,
 		 subname ? subname : "");
 
 	if (mmc_card_mmc(card))
@@ -4986,8 +4988,13 @@ static int mmc_blk_probe(struct mmc_card *card)
 		}
 		dev_set_drvdata(&card->dev, md);
 		pm_runtime_enable(&card->dev);
+		#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+		mmc_pilot_public_bind(&md->queue,md->disk);
+#endif
 		device_add_disk(md->parent, md->disk);
+#ifndef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
 		mmc_pilot_write_register(&md->queue, md->disk);
+#endif
 		return 0;
 	}
 	if (mmc_blk_alloc_parts(card, md))

@@ -31,3 +31,6 @@ obj-$(CONFIG_MMC_FFU)		+= ffu.o
 obj-$(CONFIG_MMC_BLOCK_IO_LOG)	+= mtk_mmc_block.o
 obj-$(CONFIG_MTK_MMC_PWR_WP) 	+= mtk_emmc_write_protect.o
 obj-$(CONFIG_MMC_CRYPTO)	+= mmc_crypto.o crypto.o
+
+# Normal SD request prep, opt-in only
+mmc_block-$(CONFIG_MMC_A32_SD_MQ_PUBLIC_RW) += sd-public-write-prep.o

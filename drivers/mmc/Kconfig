@@ -102,6 +102,34 @@ config MMC_A32_SD_MQ_WRITE_PILOT
 	  node, mount, partition or arbitrary payload is exposed. Same one
 	  CMD24 per boot, checked programming retirement and guard readback.
 
+config MMC_A32_SD_MQ_PUBLIC_RW
+	bool "Experimental normal MQ write-through on exact A32 external SDSC"
+	depends on MMC_A32_SD_MQ_WRITE_PILOT
+	default n
+	help
+	  Offline development candidate, restricted to the enrolled disposable
+	  SD card and verified data partition. Normal block requests use bounded
+	  PIO programming. The private scratch endpoint is not registered.
+	  No eMMC, no other card, no raw MMC ioctl, no cache or discard.
+
+config MMC_A32_SD_MQ_PUBLIC_CID
+	string "Explicitly enrolled SD CID for normal MQ reads and writes"
+	depends on MMC_A32_SD_MQ_PUBLIC_RW
+	default ""
+	help
+	  Use the exact 32-digit CID of the separately validated external SD.
+	  It must also match MMC_A32_MQ_PILOT_CID; leaving this empty disables
+	  selection of public MQ. Existing device and geometry checks remain.
+
+config MMC_A32_SD_MQ_PUBLIC_PM_DRAIN
+	bool "Experimental whole-request suspend admission for public SD MQ"
+	depends on MMC_A32_SD_MQ_PUBLIC_RW && PM_SLEEP
+	default n
+	help
+	  Reserve PM receipt at request acceptance. Close separate admission
+	  before system sleep and let already accepted writes retire before
+	  publishing the ordinary scan/suspend gate. Veto after bounded wait.
+
 source "drivers/mmc/core/Kconfig"
 
 source "drivers/mmc/host/Kconfig"

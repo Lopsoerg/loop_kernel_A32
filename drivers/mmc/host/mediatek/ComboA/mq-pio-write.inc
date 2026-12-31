@@ -203,6 +203,7 @@ static int a32_write_wp_map(void __iomem *base, u32 group)
  * An already-started command may drain during normal PM_PREPARE only;
  * any actual rescan, GPIO/card event, removal, WP or owner change stops.
  */
+#ifndef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
 static bool a32_write_media(struct mmc_card *card, struct msdc_host *host,
 			    int cd, u32 sector, bool preissue)
 {
@@ -214,6 +215,7 @@ static bool a32_write_media(struct mmc_card *card, struct msdc_host *host,
 		return false;
 	return true;
 }
+
 
 #ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
 struct a32_cmd24_issue {
@@ -512,6 +514,8 @@ unlock:
 	return ret;
 }
 
+#endif /* !MMC_A32_SD_MQ_PUBLIC_RW */
+
 /* Selected, previously exercised pilot slot only. Clock order matches
  * legacy resume; failure unwinds only successful enables, in reverse.
  * No CPU busy-spin forever on CKSTB and no access after clocks unwind.
@@ -556,3 +560,319 @@ unwind:
 	}
 	return ret;
 }
+
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+/* Owner callbacks must validate exact terminal identity, generation, active
+ * claim and the current sector, and commit synchronously under terminal lock.
+ */
+#include <linux/mmc/a32-public-owner.h>
+static bool public_ever_issued;
+struct public_cmd24_issue {
+ void __iomem *regs;
+ u32 arg;
+ struct public_sector_owner *owner;
+};
+static void public_cmd24_issue_now(void *cookie)
+{
+ struct public_cmd24_issue *cmd = cookie;
+ void __iomem *base = cmd->regs;
+ if (WARN_ON_ONCE(cmd->owner->issued)) return;
+ cmd->owner->issued = true;
+ public_ever_issued = true;
+ sdc_send_cmd(MMC_WRITE_BLOCK | BIT(7) | BIT(11) | BIT(13) |
+              (PILOT_SECTOR << 16), cmd->arg);
+}
+static int public_write_preflight(struct mmc_card *card, struct msdc_host *host,
+                                 int cd, u32 sector, struct public_sector_owner *owner)
+{
+	int ret = a32_pio_presence_status(card, host, cd, false);
+
+	/* Preserve real removal, protection or hardware errors. A transient
+	 * detect/rescan is not itself proof of media failure; the locked
+	 * owner callback must witness that exact current command was denied.
+	 */
+	if (ret && ret != -EAGAIN)
+		return ret;
+	if (mmc_card_readonly(card) || msdc_ops_get_ro(card->host))
+		return -EROFS;
+	if (!owner->owned(owner->context, card, sector, true))
+		return -ECANCELED;
+	return ret;
+}
+
+static bool public_write_media(struct mmc_card *card, struct msdc_host *host,
+			    int cd, u32 sector, struct public_sector_owner *owner)
+{
+	return !a32_pio_presence_status(card, host, cd, false) &&
+	       !mmc_card_readonly(card) && !msdc_ops_get_ro(card->host) &&
+	       owner->owned(owner->context, card, sector, false);
+}
+
+static int public_write_cmd24(void __iomem *base, struct mmc_card *card,
+			  struct msdc_host *host, int cd, u32 sector,
+			  u32 arg, const u32 *buf, bool *safe_reject, struct public_sector_owner *owner)
+{
+	unsigned long expires = jiffies + msecs_to_jiffies(WP_TIMEOUT_MS);
+	unsigned int words = 0, i;
+	u32 checked_arg, checked_group;
+	bool ready = false, done = false;
+	int ret;
+	struct public_cmd24_issue cmd = { .regs = base, .arg = arg, .owner = owner };
+
+
+	*safe_reject = false;
+	if (a32_write_geometry(card, sector, &checked_arg, &checked_group) ||
+	    checked_arg != arg)
+		return -ERANGE;
+	if (!a32_pio_hw_idle(base) || !a32_write_mode(base) ||
+	    readl(SDC_BLK_NUM) != 1 || !(readl(MSDC_PS) & WP_DAT0) ||
+	    readl(MSDC_INT) & (PILOT_STATUS | WP_ALIEN))
+		return -EIO;
+	ret = public_write_preflight(card, host, cd, sector, owner);
+	if (ret)
+		return ret;
+	if (!owner->commit(owner->context, card, sector,
+			   public_cmd24_issue_now, &cmd) || !owner->issued)
+		return -ECANCELED;
+
+	for (;;) {
+		u32 flags = readl(MSDC_INT);
+		u32 fifo = readl(MSDC_FIFOCS);
+		u32 tx = (fifo & MSDC_FIFOCS_TXCNT) >> 16;
+
+		if (!a32_write_mode(base) ||
+		    flags & (PILOT_ERRORS | WP_ALIEN) ||
+		    fifo & (MSDC_FIFOCS_RXCNT | MSDC_FIFOCS_CLR) ||
+		    tx > MSDC_FIFO_SZ || tx > words * sizeof(*buf))
+			return -EIO;
+		if (flags & MSDC_INT_CMDRDY) {
+			u32 r1 = readl(SDC_RESP0);
+
+			if (ready)
+				return -EIO;
+			if (!a32_write_r1_good(r1)) {
+				/* An explicit rejection before any data can be
+				 * retired only if the controller is positively
+				 * idle now, then a fresh CMD13 proves TRAN.
+				 */
+				MSDC_WRITE32(MSDC_INT, MSDC_INT_CMDRDY);
+				*safe_reject = !words &&
+					(r1 & (R1_WP_VIOLATION | R1_ILLEGAL_COMMAND |
+					       R1_ADDRESS_ERROR | R1_BLOCK_LEN_ERROR |
+					       BIT(31) | R1_CARD_IS_LOCKED)) &&
+					a32_pio_hw_idle(base) &&
+					(readl(MSDC_PS) & WP_DAT0) &&
+					!(readl(MSDC_INT) & (PILOT_STATUS | WP_ALIEN));
+				return -EIO;
+			}
+			ready = true;
+		}
+		if (flags & MSDC_INT_XFER_COMPL) {
+			if (!ready || done || words != PILOT_SECTOR / sizeof(*buf))
+				return -EIO;
+			done = true;
+		}
+		MSDC_WRITE32(MSDC_INT, flags & PILOT_STATUS);
+		if (!public_write_media(card, host, cd, sector, owner))
+			return -ENOMEDIUM;
+		if (done && !tx && !(readl(SDC_STS) & SDC_STS_CMDBUSY) &&
+		    !(readl(MSDC_INT) & (PILOT_STATUS | WP_ALIEN)))
+			return 0; /* Still need fresh CMD13 + DAT0 proof. */
+		if (!done && ready && !tx && words < PILOT_SECTOR / sizeof(*buf)) {
+			for (i = 0; i < MSDC_FIFO_SZ / sizeof(*buf); i++) {
+				if (!a32_write_mode(base) ||
+				    readl(MSDC_INT) & (PILOT_ERRORS | WP_ALIEN |
+						       MSDC_INT_XFER_COMPL) ||
+				    words >= PILOT_SECTOR / sizeof(*buf))
+					return -EIO;
+				MSDC_WRITE32(MSDC_TXDATA, buf[words++]);
+			}
+		}
+		if (time_after_eq(jiffies, expires))
+			return -ETIMEDOUT;
+		cond_resched();
+		cpu_relax();
+	}
+}
+
+static int public_write_wait_program(void __iomem *base, struct mmc_card *card,
+				  struct msdc_host *host, int cd, u32 sector,
+				  bool *program_retired, struct public_sector_owner *owner)
+{
+	unsigned long expires = jiffies + msecs_to_jiffies(WP_TIMEOUT_MS);
+	u32 r1;
+	int ret;
+
+	*program_retired = false;
+	for (;;) {
+		if (!public_write_media(card, host, cd, sector, owner))
+			return -ENOMEDIUM;
+		ret = a32_write_status(base, card->rca, &r1);
+		if (ret)
+			return ret;
+		if (R1_CURRENT_STATE(r1) == R1_STATE_TRAN &&
+		    (r1 & R1_READY_FOR_DATA) && (readl(MSDC_PS) & WP_DAT0) &&
+		    a32_pio_hw_idle(base) &&
+		    !(readl(MSDC_INT) & (PILOT_STATUS | WP_ALIEN))) {
+			*program_retired = true;
+			return a32_write_r1_good(r1) ? 0 : -EIO;
+		}
+		if (r1 & ~(0x1e00U | R1_READY_FOR_DATA))
+			return -EIO;
+		if (R1_CURRENT_STATE(r1) != R1_STATE_PRG &&
+		    R1_CURRENT_STATE(r1) != R1_STATE_TRAN)
+			return -EIO;
+		if (time_after_eq(jiffies, expires))
+			return -ETIMEDOUT;
+		usleep_range(500, 1000);
+	}
+}
+
+int public_mq_pio_write(struct mmc_card *card, u32 sector, const void *buf,
+		      bool *retired, struct public_sector_owner *owner)
+{
+	struct mmc_host *mmc;
+	struct msdc_host *host;
+	void __iomem *base;
+	u32 arg, group, raw, saved_nr, saved_pio, r1;
+	int cd, ret = -EPERM;
+	bool nonwrite_unresolved = false, program_retired = false;
+	bool safe_reject = false, clean = false;
+
+
+	if (!retired)
+		return -EINVAL;
+	*retired = true;
+	if (!owner || !owner->owned || !owner->commit || owner->issued || !buf || !IS_ALIGNED((unsigned long)buf, sizeof(u32)) ||
+	    !msdc_mq_pio_eligible(card) || !mmc_a32_ctx_claimed(card) ||
+	    !owner->owned(owner->context, card, sector, true))
+		return -EPERM;
+	ret = a32_write_geometry(card, sector, &arg, &group);
+	if (ret)
+		return ret;
+	mmc = card->host;
+	host = mmc_priv(mmc);
+	base = host->base;
+	mutex_lock(&a32_pio_lock);
+
+	ret = -EIO;
+	if (!a32_pio_used || a32_pio_clk_failed || a32_pio_pm_off ||
+	    !msdc_mq_pio_eligible(card) ||
+	    pm_runtime_suspended(mmc_dev(mmc)) || mmc_card_suspended(card) ||
+	    host->power_mode != MMC_POWER_ON || !host->sclk ||
+	    host->need_tune || host->tuning_in_progress || mmc->need_retune ||
+	    mmc->doing_retune || mmc->retune_paused)
+		goto unlock;
+	cd = of_get_named_gpio(mmc_dev(mmc)->of_node, "cd-gpios", 0);
+	if (!gpio_is_valid(cd))
+		goto unlock;
+	ret = public_write_preflight(card, host, cd, sector, owner);
+	if (ret)
+		goto unlock;
+	ret = -EIO; /* later controller readiness failures are not success */
+	if (!a32_pio_sw_idle(host) ||
+	    work_busy(&host->data_timeout_work.work) & WORK_BUSY_RUNNING)
+		goto unlock;
+	cancel_delayed_work_sync(&host->data_timeout_work);
+	disable_irq(host->irq);
+	if (!a32_pio_sw_idle(host) || !a32_pio_hw_idle(base) ||
+	    !(readl(MSDC_PS) & WP_DAT0) ||
+	    readl(MSDC_INT) & WP_ALIEN)
+		goto irq_on;
+	raw = readl(MSDC_INT);
+	MSDC_WRITE32(MSDC_INT, raw & PILOT_STATUS);
+	if (readl(MSDC_INT) & (PILOT_STATUS | WP_ALIEN))
+		goto irq_on;
+	saved_nr = readl(SDC_BLK_NUM);
+	saved_pio = readl(MSDC_CFG) & MSDC_CFG_PIO;
+	MSDC_SET_BIT32(MSDC_CFG, MSDC_CFG_PIO);
+	MSDC_WRITE32(SDC_BLK_NUM, 1);
+	if (!a32_write_mode(base) || !a32_pio_hw_idle(base) ||
+	    readl(SDC_BLK_NUM) != 1)
+		goto restore;
+	nonwrite_unresolved = true;
+	ret = a32_write_wp_map(base, group);
+	if (ret) {
+		nonwrite_unresolved = ret != -EROFS;
+		goto finish;
+	}
+	nonwrite_unresolved = false;
+	ret = public_write_preflight(card, host, cd, sector, owner);
+	if (ret)
+		goto finish;
+	nonwrite_unresolved = true;
+	ret = a32_pio_set512(base);
+	if (ret)
+		goto finish;
+	nonwrite_unresolved = false;
+	ret = public_write_preflight(card, host, cd, sector, owner);
+	if (ret)
+		goto finish;
+	nonwrite_unresolved = true;
+	ret = a32_write_status(base, card->rca, &r1);
+	if (ret)
+		goto finish;
+	nonwrite_unresolved = false;
+	if (!a32_write_r1_good(r1) || !(readl(MSDC_PS) & WP_DAT0)) {
+		ret = -EIO;
+		goto finish;
+	}
+	ret = public_write_cmd24(base, card, host, cd, sector, arg, buf,
+			      &safe_reject, owner);
+	if (!ret)
+		ret = public_write_wait_program(base, card, host, cd, sector,
+					     &program_retired, owner);
+	else if (safe_reject)
+		(void)public_write_wait_program(base, card, host, cd, sector,
+					     &program_retired, owner); /* keep original error */
+finish:
+	/* No speculative reset after any CMD24. On ambiguous program/host
+	 * state, leave clocks/card claim/buffer and disabled IRQ owned.
+	 */
+	clean = a32_pio_sw_idle(host) && a32_pio_hw_idle(base) &&
+		a32_write_mode(base) && (readl(MSDC_PS) & WP_DAT0) &&
+		!(readl(MSDC_INT) & (PILOT_STATUS | WP_ALIEN));
+	if (owner->issued)
+		clean = clean && program_retired;
+	else
+		clean = clean && !nonwrite_unresolved;
+
+	/* Only failed non-programming prechecks may follow the already
+	 * reviewed RO bounded controller reset path. Never reset after
+	 * issuing CMD24, even if no payload was accepted.
+	 */
+	if (!clean && !public_ever_issued && !a32_pio_write_issued &&
+	    a32_pio_sw_idle(host) && !(readl(MSDC_INT) & WP_ALIEN))
+		clean = a32_pio_reset(base) && (readl(MSDC_PS) & WP_DAT0);
+	if (owner->issued && ret)
+		WRITE_ONCE(a32_pio_fenced, true);
+	if (!clean) {
+		WRITE_ONCE(a32_pio_fenced, true);
+		a32_pio_unretired = true;
+		*retired = false;
+		if (!ret)
+			ret = -EIO;
+		pr_err("MQ SD write: quarantined lba=%u rc=%d cmd24=%d cfg=%08x int=%08x sts=%08x fifo=%08x dma=%08x\n",
+		       sector, ret, owner->issued, readl(MSDC_CFG),
+		       readl(MSDC_INT), readl(SDC_STS), readl(MSDC_FIFOCS),
+		       readl(MSDC_DMA_CFG));
+		goto unlock;
+	}
+restore:
+	MSDC_WRITE32(SDC_BLK_NUM, saved_nr);
+	if (!saved_pio)
+		MSDC_CLR_BIT32(MSDC_CFG, MSDC_CFG_PIO);
+	if (readl(SDC_BLK_NUM) != saved_nr ||
+	    (readl(MSDC_CFG) & MSDC_CFG_PIO) != saved_pio) {
+		WRITE_ONCE(a32_pio_fenced, true);
+		ret = -EIO;
+	}
+irq_on:
+	enable_irq(host->irq);
+unlock:
+	mutex_unlock(&a32_pio_lock);
+	return ret;
+}
+
+
+#endif

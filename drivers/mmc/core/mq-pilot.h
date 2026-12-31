@@ -1,6 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #ifndef _MMC_MQ_PILOT_H
 #define _MMC_MQ_PILOT_H
+struct mmc_queue;
+struct gendisk;
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+void mmc_pilot_public_bind(struct mmc_queue *, struct gendisk *);
+#endif
 #include "queue.h"
 
 #ifdef CONFIG_MMC_A32_MQ_PILOT

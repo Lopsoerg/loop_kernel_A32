@@ -9,6 +9,9 @@ static void mmc_mq_terminal_work(struct work_struct *work)
 	struct request *rq;
 	unsigned long flags;
 	blk_status_t status;
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+	unsigned int prefix;
+#endif
 	u64 token;
 
 	spin_lock_irqsave(&term->lock, flags);
@@ -23,11 +26,21 @@ static void mmc_mq_terminal_work(struct work_struct *work)
 	rq = term->rq;
 	token = term->token;
 	status = term->status;
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+	prefix = term->public_prefix;
+#endif
 	spin_unlock_irqrestore(&term->lock, flags);
 
 	/* A timeout that won completion must never expose staged read data. */
 	if (status == BLK_STS_OK && term->publish)
 		term->publish(rq);
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+	/* Only positively retired WRITE sectors may succeed on an errored
+	 * request. Completion worker owns the tag; no partial requeue.
+	 * A prefix is always strictly shorter than the request. */
+	if (prefix && status != BLK_STS_OK)
+		WARN_ON_ONCE(!blk_update_request(rq, BLK_STS_OK, prefix));
+#endif
 	/* No request dereference after this call; tag may now be reused. */
 	blk_mq_end_request(rq, status);
 
@@ -61,6 +74,9 @@ void mmc_mq_terminal_init(struct mmc_mq_terminal *term,
 	term->token = 0;
 	atomic64_set(&term->completion_gate, 0);
 	term->status = BLK_STS_IOERR;
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+	term->public_prefix = 0;
+#endif
 	term->state = MMC_TERM_IDLE;
 }
 
@@ -79,6 +95,9 @@ int mmc_mq_terminal_arm(struct mmc_mq_terminal *term, struct request *rq,
 		term->token = token;
 		atomic64_set(&term->completion_gate, (s64)token);
 		term->status = BLK_STS_IOERR;
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+	term->public_prefix = 0;
+#endif
 		term->state = MMC_TERM_LIVE;
 		ret = 0;
 	}
@@ -150,6 +169,49 @@ out:
 	return ret;
 }
 
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+int mmc_mq_terminal_retire_write(struct mmc_mq_terminal *term, struct request *rq,
+			   u64 token, blk_status_t status, unsigned int bytes)
+{
+	unsigned long flags;
+	int ret = -EINVAL;
+
+	spin_lock_irqsave(&term->lock, flags);
+	if (term->rq != rq || term->token != token)
+		goto out;
+	if (term->state != MMC_TERM_LIVE &&
+	    term->state != MMC_TERM_TIMER_OWNED)
+		goto out;
+
+	if (req_op(rq) != REQ_OP_WRITE || (bytes & 511) || bytes > blk_rq_bytes(rq))
+		goto out;
+	if (status == BLK_STS_OK && bytes != blk_rq_bytes(rq))
+		status = BLK_STS_IOERR;
+	/* Preserve only a strictly partial confirmed prefix. A fully
+	 * retired request whose timeout already won is reported timeout,
+	 * not exposed as a successful completion after timeout. */
+	term->public_prefix = bytes < blk_rq_bytes(rq) ? bytes : 0;
+	if (term->state == MMC_TERM_TIMER_OWNED) {
+		term->state = MMC_TERM_RETIRED_TIMEOUT;
+		term->status = BLK_STS_TIMEOUT;
+		if (!blk_mq_complete_request_owned(rq)) {
+			term->state = MMC_TERM_FAILED;
+			ret = -EIO;
+			goto out;
+		}
+	} else {
+		term->state = MMC_TERM_RETIRED;
+		term->status = status;
+		blk_mq_complete_request(rq);
+	}
+	/* Completion callback can run inline. It only schedules work. */
+	ret = 0;
+out:
+	spin_unlock_irqrestore(&term->lock, flags);
+	return ret;
+}
+
+#endif
 /* Actual block completion callback: no terminal lock and no sleeping. */
 void mmc_mq_terminal_complete(struct mmc_mq_terminal *term, struct request *rq,
 			      u64 token)

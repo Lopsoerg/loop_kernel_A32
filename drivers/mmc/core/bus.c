@@ -23,6 +23,9 @@
 #include <linux/mmc/host.h>
 
 #include "core.h"
+#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+int mmc_a32_public_pm_wait(struct mmc_host *h);
+#endif
 #include "card.h"
 #include "host.h"
 #include "sdio_cis.h"
@@ -147,6 +150,15 @@ static void mmc_bus_shutdown(struct device *dev)
 	if (dev->driver && drv->shutdown)
 		drv->shutdown(card);
 
+	#ifdef CONFIG_MMC_A32_SD_MQ_PUBLIC_RW
+	/* If the selected external slot has unresolved programming or a
+	 * pinned claim, don't actively deselect/power it off. Global final
+	 * power loss is not preventable by this void shutdown callback. */
+	if (mmc_a32_public_pm_wait(host)) {
+		dev_err(dev,"External SD programming uncertain; skip card poweroff\n");
+		return;
+	}
+#endif
 	if (host->bus_ops->shutdown) {
 		ret = host->bus_ops->shutdown(host);
 		if (ret)
