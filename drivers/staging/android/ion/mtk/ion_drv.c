@@ -12,6 +12,7 @@
  */
 #include <linux/uaccess.h>
 #include <linux/err.h>
+#include <linux/moduleparam.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -590,6 +591,16 @@ err:
 	return ret;
 }
 
+/* vm_map_ram uses per-CPU blocks up to BITS_PER_LONG pages. */
+#define ION_DISPLAY_CHUNK_PAGES 64U
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_MACH_MT6768)
+static bool display_chunked_map;
+module_param(display_chunked_map, bool, 0644);
+MODULE_PARM_DESC(display_chunked_map,
+		 "Use up to eight short mappings per normal display input");
+#endif
+
 /*
  * One-shot normal display input only. The caller pins the handle; the lock
  * keeps heap metadata and shared kernel mappings unchanged until unmap.
@@ -605,11 +616,22 @@ noinline int ion_mtk_try_invalidate_display_small(struct ion_client *client,
 	struct scatterlist *sg;
 	struct page **pages = NULL;
 	unsigned int npages, used = 0, i, j;
+	struct {
+		void *va;
+		unsigned int count;
+	} chunks[8];
+	unsigned int mapped = 0;
+	size_t max_pages = ION_DISPLAY_CHUNK_PAGES;
 	pgprot_t prot;
-	void *va;
 	int ret = 0;
 
-	if (!size || size > 64UL * PAGE_SIZE || !IS_ALIGNED(size, PAGE_SIZE))
+#ifdef CONFIG_MACH_MT6768
+	/* At most one 4 KiB page of temporary page pointers on arm64. */
+	if (READ_ONCE(display_chunked_map))
+		max_pages *= ARRAY_SIZE(chunks);
+#endif
+	if (!size || size > max_pages * PAGE_SIZE ||
+	    !IS_ALIGNED(size, PAGE_SIZE))
 		return 0;
 	npages = size >> PAGE_SHIFT;
 
@@ -647,14 +669,33 @@ noinline int ion_mtk_try_invalidate_display_small(struct ion_client *client,
 	/* Match ion_heap_map_kernel's attributes; never publish this alias. */
 	prot = (buffer->flags & ION_FLAG_CACHED) ?
 		PAGE_KERNEL : pgprot_writecombine(PAGE_KERNEL);
-	va = vm_map_ram(pages, npages, NUMA_NO_NODE, prot);
-	if (!va)
-		goto out;
-	ret = __cache_sync_by_range(client, ION_CACHE_INVALID_BY_RANGE,
-				    (unsigned long)va, size, 1);
-	vm_unmap_ram(va, npages);
+	/*
+	 * Map every chunk before invalidating anything. On a partial map
+	 * failure the caller can still use the ordinary whole-buffer path.
+	 */
+	for (i = 0; i < npages; i += ION_DISPLAY_CHUNK_PAGES) {
+		unsigned int n = min(npages - i, ION_DISPLAY_CHUNK_PAGES);
+
+		chunks[mapped].va = vm_map_ram(pages + i, n, NUMA_NO_NODE,
+					       prot);
+		if (!chunks[mapped].va)
+			goto unmap;
+		chunks[mapped++].count = n;
+	}
+	for (i = 0; i < mapped; i++) {
+		ret = __cache_sync_by_range(client, ION_CACHE_INVALID_BY_RANGE,
+					    (unsigned long)chunks[i].va,
+					    chunks[i].count * PAGE_SIZE, 1);
+		if (ret)
+			break;
+	}
 	if (!ret)
 		ret = 1;
+unmap:
+	while (mapped) {
+		mapped--;
+		vm_unmap_ram(chunks[mapped].va, chunks[mapped].count);
+	}
 out:
 	kfree(pages);
 	mutex_unlock(&buffer->lock);
